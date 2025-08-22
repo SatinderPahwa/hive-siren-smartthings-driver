@@ -15,6 +15,10 @@ local Level = clusters.Level
 local PowerConfiguration = clusters.PowerConfiguration
 local Basic = clusters.Basic
 
+-- Manufacturer specific constants from PRD
+local MFG_CODE = 0x1168  -- Manufacturer code for LDS/Hive
+local SOUNDER_STATE_ATTR = 0x4028  -- Manufacturer-specific sounder state attribute
+
 -- PRD-specified endpoints
 local SIREN_ENDPOINT = 0x01  -- EP 0x01: IAS Warning Device (0x0403)
 local LIGHT_ENDPOINT = 0x02  -- EP 0x02: Dimmable Light (0x0101)
@@ -33,7 +37,8 @@ local SIREN_LEVEL_LOW = 0
 local SIREN_LEVEL_MEDIUM = 1
 local SIREN_LEVEL_HIGH = 2
 local SIREN_LEVEL_VERY_HIGH = 3
-local DEFAULT_WARNING_DURATION = 60
+local DEFAULT_WARNING_DURATION = 60  -- Fallback if MaxDuration not available
+local siren_timer = nil  -- Timer for tracking siren state
 
 ---
 -- CAPABILITY HANDLERS
@@ -42,16 +47,27 @@ local DEFAULT_WARNING_DURATION = 60
 local function handle_alarm(driver, device, command)
   log.info(string.format("ALARM HANDLER: Received command: %s", command.command))
   
+  -- Cancel any existing timer
+  if siren_timer then
+    device.thread:cancel_timer(siren_timer)
+    siren_timer = nil
+  end
+  
   local warning_mode = WARNING_MODE_BURGLAR
   local strobe = STROBE_NO
   local siren_level = SIREN_LEVEL_HIGH
-  local duration = DEFAULT_WARNING_DURATION
+  
+  -- Get device's MaxDuration or use default
+  local max_duration = device:get_field("max_duration") or DEFAULT_WARNING_DURATION
+  local duration = max_duration  -- Use max duration for all active warnings
 
   if command.command == "off" then
+    -- Send explicit stop command
     warning_mode = WARNING_MODE_STOP
     siren_level = SIREN_LEVEL_LOW
     duration = 0
     strobe = STROBE_NO
+    log.info("Sending STOP command to turn off siren")
   elseif command.command == "siren" then
     -- Siren only - use EMERGENCY mode for strong activation
     warning_mode = WARNING_MODE_EMERGENCY
@@ -74,14 +90,45 @@ local function handle_alarm(driver, device, command)
   local strobe_duty_cycle = (strobe == STROBE_YES) and 50 or 0
   local strobe_level = (strobe == STROBE_YES) and SIREN_LEVEL_HIGH or 0
   
-  log.info(string.format("PRD-Compliant StartWarning: mode=0x%02X, duration=%d, strobe_duty=%d, strobe_level=%d", 
+  log.info(string.format("PRD-Compliant StartWarning: mode=0x%02X, duration=%d sec, strobe_duty=%d, strobe_level=%d", 
     warning_info, duration, strobe_duty_cycle, strobe_level))
   
   -- Send command to siren endpoint
   device:send(IASWD.server.commands.StartWarning(device, warning_info, duration, strobe_duty_cycle, strobe_level):to_endpoint(SIREN_ENDPOINT))
   
-  -- Log command sent (removed sounder state read as attribute doesn't exist)
-  log.info("StartWarning command sent to device")
+  -- Set timer for automatic status update when siren should stop (only for non-stop commands)
+  if command.command ~= "off" and duration > 0 then
+    siren_timer = device.thread:call_with_delay(duration, function()
+      log.info("Siren auto-stop timer expired after " .. duration .. " seconds")
+      device:emit_component_event(
+        device.profile.components.main, 
+        capabilities.alarm.alarm("off")
+      )
+      siren_timer = nil
+    end)
+  end
+  
+  -- Read sounder state after sending command (manufacturer-specific attribute)
+  device.thread:call_with_delay(1, function()
+    log.info("Reading manufacturer-specific sounder state attribute")
+    -- Using raw read for manufacturer-specific attribute
+    local data_types = require "st.zigbee.data_types"
+    local read_attribute = require "st.zigbee.zcl.global_commands.read_attribute"
+    local read_body = read_attribute.ReadAttribute({
+      read_attribute.ReadAttributeAttributeRecord(SOUNDER_STATE_ATTR, data_types.Uint8.ID)
+    })
+    
+    local zclh = require "st.zigbee.zcl.frame"
+    local zcl_frame = zclh.ZCLFrame({
+      hdr = zclh.ZCLHeader({
+        cmd = data_types.ZCLCommandId(read_attribute.ReadAttribute.ID),
+        mfg_code = data_types.validate_or_build_type(MFG_CODE, data_types.Uint16, "mfg_code")
+      }),
+      body = read_body
+    })
+    
+    device:send(zcl_frame:to_endpoint(SIREN_ENDPOINT))
+  end)
   
   device:emit_component_event(
     device.profile.components.main, 
@@ -224,6 +271,9 @@ local function do_configure(driver, device)
   device:send(OnOff.attributes.OnOff:configure_reporting(device, 0, 300, 1):to_endpoint(LIGHT_ENDPOINT))
   device:send(Level.attributes.CurrentLevel:configure_reporting(device, 1, 3600, 1):to_endpoint(LIGHT_ENDPOINT))
   
+  -- Read MaxDuration from IASWD cluster (PRD shows this is critical)
+  device:send(IASWD.attributes.MaxDuration:read(device):to_endpoint(SIREN_ENDPOINT))
+  
   -- Read initial states
   device:send(PowerConfiguration.attributes.BatteryPercentageRemaining:read(device):to_endpoint(SIREN_ENDPOINT))
   device:send(OnOff.attributes.OnOff:read(device):to_endpoint(LIGHT_ENDPOINT))
@@ -290,7 +340,35 @@ local function level_attr_handler(driver, device, value, zb_rx)
   end
 end
 
--- Removed sounder state handler as SounderState attribute doesn't exist in framework
+-- MaxDuration attribute handler
+local function max_duration_handler(driver, device, value, zb_rx)
+  if value and value.value then
+    log.info(string.format("Device MaxDuration: %d seconds (%d minutes)", value.value, math.floor(value.value/60)))
+    device:set_field("max_duration", value.value)
+  end
+end
+
+-- Manufacturer-specific sounder state handler
+local function sounder_state_handler(driver, device, value, zb_rx)
+  if value and value.value ~= nil then
+    local is_sounding = value.value == 1
+    log.info(string.format("Sounder state (0x4028): %s (value=0x%02X)", 
+      is_sounding and "SOUNDING" or "SILENT", value.value))
+    
+    -- Update alarm status based on sounder state
+    if not is_sounding then
+      -- Siren has stopped
+      if siren_timer then
+        device.thread:cancel_timer(siren_timer)
+        siren_timer = nil
+      end
+      device:emit_component_event(
+        device.profile.components.main, 
+        capabilities.alarm.alarm("off")
+      )
+    end
+  end
+end
 
 ---
 -- DRIVER DEFINITION
@@ -321,6 +399,7 @@ local hive_siren_driver = {
     },
     [capabilities.refresh.ID] = {
       [capabilities.refresh.commands.refresh.NAME] = function(driver, device)
+        device:send(IASWD.attributes.MaxDuration:read(device):to_endpoint(SIREN_ENDPOINT))
         device:send(PowerConfiguration.attributes.BatteryPercentageRemaining:read(device):to_endpoint(SIREN_ENDPOINT))
         device:send(OnOff.attributes.OnOff:read(device):to_endpoint(LIGHT_ENDPOINT))
         device:send(Level.attributes.CurrentLevel:read(device):to_endpoint(LIGHT_ENDPOINT))
@@ -344,6 +423,10 @@ local hive_siren_driver = {
       },
       [Level.ID] = {
         [Level.attributes.CurrentLevel.ID] = level_attr_handler
+      },
+      [IASWD.ID] = {
+        [IASWD.attributes.MaxDuration.ID] = max_duration_handler,
+        -- Manufacturer-specific sounder state (0x4028) handled separately
       }
     }
   },
