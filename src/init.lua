@@ -19,13 +19,20 @@ local Basic = clusters.Basic
 local SIREN_ENDPOINT = 0x01  -- EP 0x01: IAS Warning Device (0x0403)
 local LIGHT_ENDPOINT = 0x02  -- EP 0x02: Dimmable Light (0x0101)
 
--- IAS WD Constants
-local WARNING_MODE_STOP = 0
-local WARNING_MODE_BURGLAR = 1
+-- IAS WD Constants (PRD-Compliant)
+local WARNING_MODE_STOP = 0x00
+local WARNING_MODE_BURGLAR = 0x01
+local WARNING_MODE_FIRE = 0x02
+local WARNING_MODE_EMERGENCY = 0x03
+local WARNING_MODE_POLICE_PANIC = 0x04
+local WARNING_MODE_FIRE_PANIC = 0x05
+local WARNING_MODE_EMERGENCY_PANIC = 0x06
 local STROBE_NO = 0
 local STROBE_YES = 1
 local SIREN_LEVEL_LOW = 0
-local SIREN_LEVEL_HIGH = 3
+local SIREN_LEVEL_MEDIUM = 1
+local SIREN_LEVEL_HIGH = 2
+local SIREN_LEVEL_VERY_HIGH = 3
 local DEFAULT_WARNING_DURATION = 60
 
 ---
@@ -46,32 +53,35 @@ local function handle_alarm(driver, device, command)
     duration = 0
     strobe = STROBE_NO
   elseif command.command == "siren" then
-    -- Siren only - no strobe
-    warning_mode = WARNING_MODE_BURGLAR
+    -- Siren only - use EMERGENCY mode for strong activation
+    warning_mode = WARNING_MODE_EMERGENCY
     strobe = STROBE_NO
     siren_level = SIREN_LEVEL_HIGH
   elseif command.command == "strobe" then
-    -- Strobe only - no siren (use stop mode)
-    warning_mode = WARNING_MODE_STOP
+    -- Strobe only - use EMERGENCY mode with strobe enabled but low siren
+    warning_mode = WARNING_MODE_EMERGENCY
     strobe = STROBE_YES
-    siren_level = SIREN_LEVEL_LOW
+    siren_level = SIREN_LEVEL_LOW  -- Keep siren quiet but mode active
   elseif command.command == "both" then
-    -- Both siren and strobe
+    -- Both siren and strobe - use BURGLAR mode
     warning_mode = WARNING_MODE_BURGLAR
     strobe = STROBE_YES
     siren_level = SIREN_LEVEL_HIGH
   end
 
-  -- Build IASWD command parameters according to PRD
+  -- Build IASWD command parameters according to PRD specifications
   local warning_info = (warning_mode & 0x0F) | ((strobe & 0x03) << 4) | ((siren_level & 0x03) << 6)
   local strobe_duty_cycle = (strobe == STROBE_YES) and 50 or 0
-  local strobe_level = (strobe == STROBE_YES) and siren_level or 0
+  local strobe_level = (strobe == STROBE_YES) and SIREN_LEVEL_HIGH or 0
   
-  log.info(string.format("Sending StartWarning: mode=0x%02X, duration=%d, strobe_duty=%d, strobe_level=%d", 
+  log.info(string.format("PRD-Compliant StartWarning: mode=0x%02X, duration=%d, strobe_duty=%d, strobe_level=%d", 
     warning_info, duration, strobe_duty_cycle, strobe_level))
   
   -- Send command to siren endpoint
   device:send(IASWD.server.commands.StartWarning(device, warning_info, duration, strobe_duty_cycle, strobe_level):to_endpoint(SIREN_ENDPOINT))
+  
+  -- Log command sent (removed sounder state read as attribute doesn't exist)
+  log.info("StartWarning command sent to device")
   
   device:emit_component_event(
     device.profile.components.main, 
@@ -280,6 +290,8 @@ local function level_attr_handler(driver, device, value, zb_rx)
   end
 end
 
+-- Removed sounder state handler as SounderState attribute doesn't exist in framework
+
 ---
 -- DRIVER DEFINITION
 ---
@@ -340,12 +352,6 @@ local hive_siren_driver = {
     added = device_added,
     init = device_init,
     doConfigure = do_configure
-  },
-  
-  driver_lifecycle = {
-    init = function(driver)
-      log.info("Hive Siren driver starting up...")
-    end
   }
 }
 
