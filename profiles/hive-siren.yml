@@ -3,6 +3,8 @@ components:
   # Component for the primary siren functionality on Endpoint 0x01
   - id: main
     capabilities:
+      - id: switch
+        version: 1
       - id: alarm
         version: 1
       - id: battery
